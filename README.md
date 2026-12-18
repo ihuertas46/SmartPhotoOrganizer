@@ -167,6 +167,154 @@ Esta fase corresponde al módulo 5. Se entrena una vez, aparte, y la aplicación
 
 **Cautelas:** empezar por la mascota, porque reconocer personas es dato biométrico sensible; usarlo solo en local y con consentimiento. CLIP no distingue bien identidades parecidas, así que la precisión se mide antes de usarlo en las reglas. Más adelante, una pestaña «Enseña a la app» en la interfaz podría etiquetar ejemplos y reentrenar.
 
+## Forma de trabajo: PBIs, harness de desarrollo y LiteLLM
+
+El proyecto lo desarrollan dos personas con ayuda de IA. Esta sección describe cómo se organiza ese trabajo. Es independiente de la aplicación: LangGraph y Langfuse siguen siendo el harness y la observabilidad **de la herramienta de fotos**; lo que sigue es el harness y la medición **del desarrollo**.
+
+| Pieza | Para qué sirve | Dónde vive |
+| --- | --- | --- |
+| Skill `crear-pbi` | Redactar PBIs homogéneos y publicarlos como GitHub Issues | `.github/skills/crear-pbi/SKILL.md` |
+| Harness de desarrollo | Que la IA implemente, pruebe y proponga un PR de los PBIs que se le asignen | `.github/workflows/pbi-ai.yml` (GitHub Actions) |
+| Servidor LiteLLM | Pasarela única al modelo para medir gasto, tokens y tiempos | Servidor compartido, `infra/litellm/` |
+
+**Decisiones tomadas:**
+
+- El backlog son **GitHub Issues** del repositorio.
+- El harness se dispara **al crear o asignar un issue a la IA**: un workflow de GitHub ejecuta todo el proceso sin intervención y termina en un PR en borrador.
+- LiteLLM se instala en un **servidor compartido** para los dos.
+- Proveedor de modelos: **probablemente OpenAI** (pendiente de confirmar).
+
+### Skill para crear PBIs
+
+Una skill de Copilot (`.github/skills/crear-pbi/SKILL.md`) que convierte una idea en un PBI listo para el backlog. Se invoca, por ejemplo, con «Usa la skill `crear-pbi` para redactar un PBI de la fase 1: leer la fecha del nombre de las imágenes de WhatsApp».
+
+1. Pregunta lo que falte: fase, objetivo y si lo hará una persona o la IA.
+2. Redacta el PBI con la plantilla y lo muestra para revisarlo.
+3. Solo tras la aprobación, crea el issue con `gh issue create`, con sus etiquetas y, si procede, asignado a la IA.
+
+**Plantilla de PBI:**
+
+```markdown
+## Historia
+Como <usuario>, quiero <capacidad> para <beneficio>.
+
+## Contexto
+Fase del plan, módulos afectados (`src/scan.py`…) y enlaces útiles.
+
+## Criterios de aceptación
+- [ ] Dado <situación>, cuando <acción>, entonces <resultado>.
+- [ ] ...
+
+## Tests esperados
+- Caso normal, caso límite y caso de error.
+
+## Fuera de alcance
+Lo que no debe tocarse.
+
+## Definición de hecho
+- [ ] Tests nuevos y existentes en verde
+- [ ] Lint sin errores
+- [ ] README o docs actualizados si cambia el uso
+- [ ] PR revisado por la otra persona
+```
+
+**Etiquetas:** `fase-0` … `fase-6` (fase del plan), `ia` / `humano` (quién lo hace), `tamaño-S|M|L` y `bloqueado`.
+
+**Reglas para que un PBI sea apto para la IA:** pequeño (tamaño S), con criterios verificables por tests, limitado a `src/` y `tests/`, sin dependencias nuevas, sin credenciales y sin fotos personales (solo `data/sample/`). Lo demás se marca como `humano`.
+
+### Harness de desarrollo con GitHub Actions
+
+Cuando un issue se asigna a la cuenta de GitHub reservada para la IA (al crearlo o después), salta el workflow `pbi-ai.yml` y recorre estos pasos:
+
+| Paso | Qué hace | Si falla |
+| --- | --- | --- |
+| 1. Comprobar | Que el issue lo creó o asignó uno de los dos, tiene la plantilla completa y la etiqueta `ia` | Comenta en el issue qué falta y se detiene |
+| 2. Planificar | El agente lee el issue y el código y escribe un plan breve como comentario | Se detiene |
+| 3. Tests primero | Escribe los tests a partir de los criterios de aceptación y comprueba que fallan | Se detiene |
+| 4. Implementar | Escribe el código mínimo para que pasen | Reintenta hasta 3 veces con el error |
+| 5. Validar | Ejecuta todos los tests, el lint (`ruff`) y comprueba que solo se tocaron archivos permitidos | Reintenta o se detiene con el informe |
+| 6. Revisar | Una segunda llamada al modelo revisa el diff contra los criterios | Anota las dudas en el PR |
+| 7. Publicar | Crea la rama `ai/issue-<n>`, abre un **PR en borrador** enlazado al issue y comenta un resumen con tiempo, tokens y coste | — |
+
+**Garantías:**
+
+- Nunca hace merge ni toca la rama principal; la otra persona revisa siempre el PR.
+- Todas las llamadas al modelo pasan por LiteLLM con una clave propia de CI, de modo que el gasto queda registrado y limitado por presupuesto.
+- Un issue a la vez (`concurrency`) y tiempo máximo por ejecución (`timeout-minutes`).
+- Para pararlo: quitar la asignación, cerrar el issue o cancelar la ejecución en Actions.
+
+**Motor del agente:** un agente de código ejecutable en CI que admita un endpoint compatible con OpenAI (por ejemplo, OpenAI Codex CLI o Aider) apuntando a LiteLLM. Se elige al montar el piloto.
+
+**Configuración en GitHub** (**Settings → Secrets and variables → Actions**):
+
+| Tipo | Nombre | Valor |
+| --- | --- | --- |
+| Variable | `AI_ASSIGNEE` | Usuario de GitHub reservado como «la IA» |
+| Variable | `AI_APPROVERS` | Los dos usuarios autorizados, p. ej. `["persona1","persona2"]` |
+| Variable | `LITELLM_BASE_URL` | URL del servidor, p. ej. `https://llm.ejemplo.com/v1` |
+| Variable | `LITELLM_MODEL` | Alias del modelo en LiteLLM, p. ej. `capstone-code` |
+| Secreto | `LITELLM_CI_KEY` | Clave virtual de CI creada en LiteLLM (nunca la de OpenAI) |
+
+Además, en **Settings → Actions → General**, permitir que GitHub Actions cree PRs, y proteger la rama principal exigiendo revisión.
+
+**Primer piloto propuesto:** un PBI de la fase 1 para extraer la fecha de `WhatsApp Image AAAA-MM-DD at HH.MM.SS.jpeg`, con tres tests: fecha válida, fecha imposible (30 de febrero) y nombre no reconocido. Prueba todo el circuito sin usar fotos reales.
+
+### Servidor LiteLLM compartido
+
+[LiteLLM](https://docs.litellm.ai/) es un proxy compatible con la API de OpenAI. Todas las llamadas al modelo (harness de CI y, si se quiere, los editores de cada uno) pasan por él y quedan registradas.
+
+**Qué permite saber:**
+
+- Gasto en USD por clave, persona, modelo y día, con presupuestos máximos.
+- Tokens de entrada y salida por llamada.
+- Latencia de cada llamada y errores.
+- Gasto por PBI, enviando el número de issue como metadato (`tags: ["issue-12"]`) en cada llamada del harness.
+
+El **tiempo total de cada tarea** lo da GitHub Actions (duración de la ejecución y de cada paso), y el harness lo incluye en el comentario final del PR junto al gasto de LiteLLM.
+
+**Instalación prevista** (Docker Compose en el servidor, en `infra/litellm/`):
+
+| Servicio | Imagen | Función |
+| --- | --- | --- |
+| `litellm` | `ghcr.io/berriai/litellm:main-stable` | Proxy y panel de administración (`/ui`) en el puerto 4000 |
+| `db` | `postgres:16` | Guarda claves, gasto y registros de llamadas |
+
+Configuración mínima (`config.yaml`):
+
+```yaml
+model_list:
+  - model_name: capstone-code          # alias que usan el harness y los editores
+    litellm_params:
+      model: openai/<modelo-elegido>
+      api_key: os.environ/OPENAI_API_KEY
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+```
+
+Variables en un `.env` del servidor, fuera del repositorio: `OPENAI_API_KEY`, `LITELLM_MASTER_KEY`, `DATABASE_URL` y `POSTGRES_PASSWORD`.
+
+**Pasos:**
+
+1. Elegir el servidor (una VM pequeña basta) con Docker y dominio con HTTPS (por ejemplo, Caddy delante). No exponer el puerto 4000 sin TLS.
+2. Copiar `compose.yaml`, `config.yaml` y `.env`, y arrancar con `docker compose up -d`.
+3. Comprobar que responde: `curl https://llm.ejemplo.com/health/liveliness`.
+4. Entrar al panel (`/ui`) con la clave maestra y crear tres claves virtuales con presupuesto mensual: `persona1`, `persona2` y `ci`.
+5. Probar una llamada con cada clave y ver en el panel el gasto, los tokens y la latencia.
+6. Guardar la clave `ci` como secreto `LITELLM_CI_KEY` en GitHub y activar el harness.
+
+**Seguridad:** la clave de OpenAI y la maestra solo viven en el servidor; cada persona y el CI usan su clave virtual, revocable. Fijar también un límite de gasto en la cuenta de OpenAI.
+
+**Relación con Langfuse:** Langfuse traza las decisiones de los agentes de la aplicación (fase 5). LiteLLM mide el coste del desarrollo. Si más adelante la aplicación también llama al modelo a través de LiteLLM, este puede reenviar las trazas a Langfuse con su callback, sin cambiar la arquitectura.
+
+### Pendiente de decidir
+
+- Modelo concreto (y confirmar OpenAI como proveedor).
+- Servidor donde se aloja LiteLLM y su dominio.
+- Herramienta de agente que ejecutará el harness en CI.
+- Presupuesto mensual por clave.
+
 ## Interfaz
 
 La interfaz decide si la herramienta se entiende de un vistazo. Para el MVP se usa Gradio Blocks con un tema propio (módulo 7), y queda como opción posterior un front web aparte, por ejemplo con Lovable (módulo 1).
@@ -187,6 +335,10 @@ fotos-organizer/
 ├── README.md
 ├── requirements.txt
 ├── .env.example            # claves de API (nunca en el repo)
+├── .github/
+│   ├── skills/crear-pbi/   # skill para redactar PBIs
+│   └── workflows/pbi-ai.yml # harness de desarrollo con IA
+├── infra/litellm/          # Compose y config del servidor LiteLLM
 ├── data/
 │   ├── sample/             # 30-50 fotos de prueba
 │   └── cache/              # embeddings, geocodificación
